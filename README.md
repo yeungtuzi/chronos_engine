@@ -5,6 +5,10 @@
 > **免版权独立发布（Clean-Room Open Source）**
 > 本仓库源码、GLSL 着色器、MIDI 作曲与混音工程、Blender 建模/物理编排脚本、11 张 Nano Banana PBR 源贴图及 AgX LUT 均为原创或遵循宽松开源协议，可在遵循 [LICENSE](LICENSE)（MIT）与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 的前提下自由构建、运行与再分发。
 
+![Chronos Engine — 4K 32-SPP Path-Traced Showcase](docs/screenshot_4k_preview.jpg)
+
+*▲ 《Chronos Engine》高潮片段实时引擎同源 **4K（3840×2160）32 SPP** 路径追踪渲染实景：双色体积聚光灯锥、点亮马林巴音键与开放 U 型回流槽、架子鼓与高光反射地板、以及四面 Nano Banana 赛博兔霓虹壁画。*
+
 ---
 
 ## Release `v1.0.0` 开箱即用发布物
