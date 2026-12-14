@@ -9,10 +9,11 @@
 
 ## 视频预览（4K 32 SPP Showcase）
 
-[![Chronos Engine — Watch 4K 32-SPP Path-Traced Showcase](docs/video_preview_card.jpg)](https://www.bilibili.com/video/BV1BaCDzvEb8)
+[![Chronos Engine — Watch 4K 32-SPP Path-Traced Showcase](docs/video_preview_card.jpg)](https://youtu.be/mvzCVVOcUIQ)
 
-*▲ 点击上方预览卡片直接播放 **4K（3840×2160）32 SPP** 同源引擎渲染全片（因 GitHub Markdown 会自动过滤外部 `<iframe>` 嵌入式播放器，此处采用高清缩略图跳转）。*
+*▲ 点击上方预览卡片直达 **4K（3840×2160）32 SPP** 同源引擎渲染全片（因 GitHub Markdown 会自动过滤外部 `<iframe>` 嵌入式播放器，此处采用高清缩略图卡片跳转）。*
 
+- **International (YouTube 4K)**：<https://youtu.be/mvzCVVOcUIQ>
 - **中国大陆观看（Bilibili）**：<https://www.bilibili.com/video/BV1BaCDzvEb8>
 - **离线 4K 32 SPP HEVC 原片下载**：[GitHub Release `v1.0.0`](https://github.com/yeungtuzi/chronos_engine/releases/tag/v1.0.0)
 
