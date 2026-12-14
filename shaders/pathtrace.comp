@@ -1,0 +1,872 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#ifndef USE_HW_RAY_QUERY
+#define USE_HW_RAY_QUERY 1
+#endif
+
+#if USE_HW_RAY_QUERY
+#extension GL_EXT_ray_query : require
+#endif
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "include/common.glsl"
+#include "include/frame_ubo.glsl"
+
+layout(set = 0, binding = 0) uniform FrameUBO {
+  FrameUniforms uFrame;
+};
+
+layout(set = 0, binding = 6) uniform sampler2D uTextures[32];
+
+#define VKPT_NO_FRAGMENT_TEXTURE_GRAD 1
+#include "include/material.glsl"
+
+layout(std430, set = 0, binding = 1) readonly buffer Vertices {
+  GpuVertex uVertices[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer Triangles {
+  GpuTriangle uTriangles[];
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer Materials {
+  GpuMaterial uMaterials[];
+};
+
+layout(std430, set = 0, binding = 4) readonly buffer EmissiveTriangles {
+  GpuEmissiveTriangle uEmissiveTriangles[];
+};
+
+layout(std430, set = 0, binding = 5) readonly buffer Instances {
+  GpuInstance uInstances[];
+};
+
+#if USE_HW_RAY_QUERY
+layout(set = 0, binding = 7) uniform accelerationStructureEXT uTlas;
+#else
+#include "include/bvh2.glsl"
+#endif
+
+// Set 1: Primary Pass G-Buffer inputs + PathTrace storage outputs
+layout(set = 1, binding = 0) uniform sampler2D uGbWorldPosDepth;
+layout(set = 1, binding = 1) uniform sampler2D uGbOctNormal;
+layout(set = 1, binding = 2) uniform sampler2D uGbAlbedoMetallic;
+layout(set = 1, binding = 3) uniform sampler2D uGbRoughEmissive;
+layout(set = 1, binding = 4) uniform sampler2D uGbMotionVector;
+layout(set = 1, binding = 5) uniform sampler2D uFwdBaseRadiance;
+
+layout(set = 1, binding = 6, rgba16f) writeonly uniform image2D uOutDemodDiffuse;
+layout(set = 1, binding = 7, rgba16f) writeonly uniform image2D uOutSpecular;
+layout(set = 1, binding = 8, rgba16f) writeonly uniform image2D uOutEmissive;
+layout(set = 1, binding = 9, r32f) writeonly uniform image2D uOutHitDistance;
+layout(set = 1, binding = 10, rgba16f) writeonly uniform image2D uOutAlbedo;
+layout(set = 1, binding = 11, rg16f) writeonly uniform image2D uOutNormal;
+layout(set = 1, binding = 12, r32f) writeonly uniform image2D uOutLinearDepth;
+layout(set = 1, binding = 13, rg16f) writeonly uniform image2D uOutMotionVector;
+
+#include "include/sampling.glsl"
+#include "include/brdf.glsl"
+#include "include/sky_nee.glsl"
+#include "include/probe.glsl"
+#include "include/light.glsl"
+
+struct RayHitInfo {
+  bool hit;
+  float t;
+  float u;
+  float v;
+  uint triIndex;
+  uint instanceId;
+};
+
+RayHitInfo traceClosest(vec3 origin, vec3 dir, float tmin, float tmax) {
+  RayHitInfo info;
+  info.hit = false;
+  info.t = tmax;
+  info.u = 0.0;
+  info.v = 0.0;
+  info.triIndex = 0u;
+  info.instanceId = 0u;
+
+#if USE_HW_RAY_QUERY
+  rayQueryEXT rq;
+  rayQueryInitializeEXT(rq, uTlas,
+                        gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+                        0xFFu, origin, tmin, dir, tmax);
+  while (rayQueryProceedEXT(rq)) {
+  }
+  if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+    info.hit = true;
+    info.t = rayQueryGetIntersectionTEXT(rq, true);
+    vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+    info.u = bary.x;
+    info.v = bary.y;
+    uint instId = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+    uint primId = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+    info.instanceId = instId;
+    info.triIndex = uInstances[instId].meta.x + primId;
+  }
+#else
+  BvhHit bhit = bvhIntersect(origin, dir, tmin, tmax, uFrame.bvhParams.x);
+  if (bhit.hit) {
+    info.hit = true;
+    info.t = bhit.t;
+    info.u = bhit.u;
+    info.v = bhit.v;
+    info.triIndex = bhit.triIndex;
+    if (uFrame.bvhParams.z > 0u &&
+        bhit.triIndex >= uFrame.bvhParams.y &&
+        bhit.triIndex < uFrame.bvhParams.y + uFrame.bvhParams.z) {
+      info.instanceId = uFrame.bvhParams.w;
+    }
+  }
+#endif
+  return info;
+}
+
+bool traceAny(vec3 origin, vec3 dir, float tmin, float tmax) {
+#if USE_HW_RAY_QUERY
+  rayQueryEXT rq;
+  // Mask 0xFEu skips no_shadow (0x01u) instances such as Marimba glow halos.
+  rayQueryInitializeEXT(rq, uTlas,
+                        gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT |
+                            gl_RayFlagsCullBackFacingTrianglesEXT,
+                        0xFEu, origin, tmin, dir, tmax);
+  while (rayQueryProceedEXT(rq)) {
+  }
+  return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+#else
+  return bvhIntersectAny(origin, dir, tmin, tmax, uFrame.bvhParams.x);
+#endif
+}
+
+struct HitSurface {
+  vec3 pos;
+  vec3 normal;
+  vec3 geomNormal;
+  vec3 emitterNormal;
+  vec2 uv;
+  uint matId;
+  uint instanceId;
+  EvaluatedMaterial mat;
+};
+
+HitSurface fetchSurface(RayHitInfo hit, vec3 rayDir, float rayT, uint bounce) {
+  HitSurface surf;
+  uvec4 tri = uTriangles[hit.triIndex].data;
+  GpuVertex v0 = uVertices[tri.x];
+  GpuVertex v1 = uVertices[tri.y];
+  GpuVertex v2 = uVertices[tri.z];
+
+  float w0 = 1.0 - hit.u - hit.v;
+  vec3 p0 = v0.pos_u.xyz;
+  vec3 p1 = v1.pos_u.xyz;
+  vec3 p2 = v2.pos_u.xyz;
+  vec3 localPos = p0 * w0 + p1 * hit.u + p2 * hit.v;
+
+  vec3 n0 = v0.norm_v.xyz;
+  vec3 n1 = v1.norm_v.xyz;
+  vec3 n2 = v2.norm_v.xyz;
+  vec3 localN = normalize(n0 * w0 + n1 * hit.u + n2 * hit.v);
+  vec3 localT = v0.tangent_mat.xyz * w0 + v1.tangent_mat.xyz * hit.u + v2.tangent_mat.xyz * hit.v;
+  vec3 localGeomN = normalize(cross(p1 - p0, p2 - p0));
+
+#if USE_HW_RAY_QUERY
+  GpuInstance inst = uInstances[hit.instanceId];
+  surf.pos = (inst.model * vec4(localPos, 1.0)).xyz;
+  surf.normal = normalize(mat3(inst.normal_mat) * localN);
+  vec3 worldT = mat3(inst.normal_mat) * localT;
+  surf.geomNormal = normalize(mat3(inst.normal_mat) * localGeomN);
+#else
+  surf.pos = localPos;
+  surf.normal = localN;
+  vec3 worldT = localT;
+  surf.geomNormal = localGeomN;
+#endif
+
+  if (dot(surf.geomNormal, surf.normal) < 0.0) surf.geomNormal = -surf.geomNormal;
+  surf.emitterNormal = surf.geomNormal;
+
+  if (dot(surf.normal, -rayDir) < 0.0) surf.normal = -surf.normal;
+  if (dot(surf.geomNormal, surf.normal) < 0.0) surf.geomNormal = -surf.geomNormal;
+
+  surf.uv = vec2(v0.pos_u.w, v0.norm_v.w) * w0 +
+            vec2(v1.pos_u.w, v1.norm_v.w) * hit.u +
+            vec2(v2.pos_u.w, v2.norm_v.w) * hit.v;
+
+  surf.matId = tri.w;
+  surf.instanceId = hit.instanceId;
+
+  float h = float(max(1u, uFrame.renderParams.y));
+  float lod = max(0.0, log2(max(rayT, 0.25) * 2.0 / h) + uFrame.jitterNdcScale.w +
+                       (bounce > 0u ? 1.5 : 0.0));
+  GpuMaterial rawMat = uMaterials[surf.matId];
+  surf.mat = evalMaterial(rawMat, surf.uv, lod);
+  const bool perfOpt = (uFrame.qualityParams.z & 8u) != 0u;
+  if ((uFrame.qualityParams.z & 4u) != 0u && rawMat.tex_indices.y >= 0 && (!perfOpt || bounce < 2u)) {
+    surf.normal = perturbNormalTangent(surf.normal, worldT, rawMat.tex_indices.y, surf.uv, lod, false);
+  }
+  if ((uFrame.qualityParams.z & 2u) != 0u && luminance(surf.mat.emissive) < 1e-4 &&
+      (!perfOpt || (bounce == 0u && rayT <= 3.2))) {
+    applyProceduralDetail(surf.pos, surf.normal, surf.mat.roughness, uFrame.effectParams.z);
+  }
+  if ((uFrame.qualityParams.z & 1u) != 0u) {
+    surf.mat.clearcoat = clamp(surf.mat.clearcoat * uFrame.effectParams.w, 0.0, 1.0);
+  } else {
+    surf.mat.clearcoat = 0.0;
+  }
+  return surf;
+}
+
+vec3 evalSurfaceEmissive(HitSurface surf, vec3 viewDir) {
+  vec3 em = surf.mat.emissive;
+  if (luminance(em) <= 1e-6) return vec3(0.0);
+  if ((surf.mat.flags & 128u) != 0u) {
+    int envTex = uMaterials[surf.matId].tex_indices.w;
+    if (envTex >= 0) {
+      em *= sampleEnvReflect(envTex, surf.normal, viewDir);
+    }
+  }
+  return em;
+}
+
+void generateCameraRay(uint px, uint py, vec2 subPx, bool useDof, vec2 lensU,
+                       out vec3 outOrigin, out vec3 outDir) {
+  float w = float(max(1u, uFrame.renderParams.x));
+  float h = float(max(1u, uFrame.renderParams.y));
+  float ndcX = ((float(px) + 0.5 + subPx.x) / w) * 2.0 - 1.0;
+  float ndcY = 1.0 - ((float(py) + 0.5 + subPx.y) / h) * 2.0;
+
+  vec3 fwd = uFrame.cameraFwdFar.xyz;
+  vec3 right = uFrame.cameraRightTanX.xyz;
+  vec3 up = uFrame.cameraUpTanY.xyz;
+  float halfW = uFrame.cameraRightTanX.w;
+  float halfH = uFrame.cameraUpTanY.w;
+
+  vec3 origin = uFrame.cameraPosNear.xyz;
+  vec3 dir = normalize(fwd + right * (ndcX * halfW) + up * (ndcY * halfH));
+
+  float lensR = uFrame.jitterLens.z;
+  float focusDist = uFrame.jitterLens.w;
+  if (useDof && lensR > 1e-5 && focusDist > 0.1) {
+    float ft = focusDist / max(dot(dir, fwd), 0.1);
+    vec3 focusPt = origin + dir * ft;
+    vec2 disk = sampleConcentricDisk(lensU.x, lensU.y) * lensR;
+    origin = origin + right * disk.x + up * disk.y;
+    dir = normalize(focusPt - origin);
+  }
+
+  outOrigin = origin;
+  outDir = dir;
+}
+
+float hgPhase(float cosTheta, float g) {
+  float g2 = g * g;
+  float denom = max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4);
+  return (1.0 - g2) / (4.0 * PI * denom * sqrt(denom));
+}
+
+uint computeBounce0NLs(float primDepth, float primRough) {
+  uint nLs0 = clamp(uFrame.qualityParams.x, 1u, 8u);
+  if ((uFrame.qualityParams.z & 8u) != 0u && primDepth > 2.4 && primRough > 0.42) {
+    nLs0 = max(1u, nLs0 / 2u);
+  }
+  return nLs0;
+}
+
+void accumAnalyticLightSample(LightSample als, vec3 rayBias, HitSurface surf, vec3 viewDir,
+                              vec3 throughput, uint bounce, float pathRoughness,
+                              bool firstIsSpecular, float invLs, uint nLs,
+                              inout vec3 sampleDiff, inout vec3 sampleSpec) {
+  if (!als.valid || als.dist <= 2e-3) return;
+  const float ndotl = dot(surf.normal, als.wi);
+  if (ndotl <= 1e-4) return;
+  const float tMax = (als.dist < 1e19) ? (als.dist - 2e-3) : 1e20;
+  if (traceAny(rayBias, als.wi, 1e-3, tMax)) return;
+  const BrdfEval brdf = evalBRDF(surf.mat, surf.normal, viewDir, als.wi);
+  if (brdf.pdf <= 1e-8) return;
+  const float wMis = (bounce <= 1u && als.lightType == 3u && als.pdfSa > 0.0)
+                         ? powerHeuristic(als.pdfSa * float(nLs), brdf.pdf)
+                         : 1.0;
+  const float scale = ndotl * invLs * wMis;
+  const vec3 dTerm = fireflyClamp(
+      throughput * brdf.diffuse * als.radianceOverPdf * scale,
+      bounce, pathRoughness);
+  const vec3 sTerm = fireflyClamp(
+      throughput * brdf.specular * als.radianceOverPdf * scale,
+      bounce, pathRoughness);
+  if (bounce == 0u) {
+    sampleDiff += dTerm;
+    sampleSpec += sTerm;
+  } else if (firstIsSpecular) {
+    sampleSpec += dTerm + sTerm;
+  } else {
+    sampleDiff += dTerm + sTerm;
+  }
+}
+
+void shadeBounceNEE(HitSurface surf, vec3 viewDir, vec3 throughput, uint bounce,
+                    float pathRoughness, bool firstIsSpecular, SkyParams sky,
+                    bool usePreethamSky, uint spp, uint nLs0Eff,
+                    inout SamplerState rng, inout vec3 sampleDiff, inout vec3 sampleSpec) {
+  vec3 rayBias = surf.pos + surf.geomNormal * 1e-3;
+  uint emissiveCount = uFrame.traceParams.w;
+
+  // NEE 1: Emissive Area Lights (only when emissive triangle table is active)
+  if (emissiveCount > 0u) {
+    float uSel = next1D(rng);
+    vec2 uPt = next2D(rng);
+    AreaLightSample ls = sampleEmissiveLight(rayBias, emissiveCount, uSel, uPt.x, uPt.y);
+    if (ls.valid) {
+      vec3 toL = ls.position - rayBias;
+      float dist = length(toL);
+      if (dist > 2e-3) {
+        vec3 wi = toL / dist;
+        float ndotl = dot(surf.normal, wi);
+        if (ndotl > 1e-4) {
+          if (!traceAny(rayBias, wi, 1e-3, dist - 2e-3)) {
+            BrdfEval brdf = evalBRDF(surf.mat, surf.normal, viewDir, wi);
+            if (brdf.pdf > 1e-8) {
+              float wMis = powerHeuristic(ls.pdfSolidAngle, brdf.pdf);
+              float scale = (ndotl * wMis) / ls.pdfSolidAngle;
+              vec3 dTerm = fireflyClamp(throughput * brdf.diffuse * ls.radiance * scale,
+                                        bounce, pathRoughness);
+              vec3 sTerm = fireflyClamp(throughput * brdf.specular * ls.radiance * scale,
+                                        bounce, pathRoughness);
+              if (bounce == 0u) {
+                sampleDiff += dTerm;
+                sampleSpec += sTerm;
+              } else if (firstIsSpecular) {
+                sampleSpec += dTerm + sTerm;
+              } else {
+                sampleDiff += dTerm + sTerm;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // NEE 2: Preetham Sky + Sun Disk (enabled only for outdoor/builtin scenes)
+  if (usePreethamSky) {
+    float uSkySel = next1D(rng);
+    vec2 uSky = next2D(rng);
+    vec3 skyWi, skyRad;
+    float skyPdfVal;
+    if (sampleSkyLight(sky, uSkySel, uSky.x, uSky.y, skyWi, skyRad, skyPdfVal)) {
+      float ndotl = dot(surf.normal, skyWi);
+      if (ndotl > 1e-4) {
+        if (!traceAny(rayBias, skyWi, 1e-3, 1e20)) {
+          BrdfEval brdf = evalBRDF(surf.mat, surf.normal, viewDir, skyWi);
+          if (brdf.pdf > 1e-8) {
+            float wMis = powerHeuristic(skyPdfVal, brdf.pdf);
+            float scale = (ndotl * wMis) / skyPdfVal;
+            vec3 dTerm = fireflyClamp(throughput * brdf.diffuse * skyRad * scale,
+                                      bounce, pathRoughness);
+            vec3 sTerm = fireflyClamp(throughput * brdf.specular * skyRad * scale,
+                                      bounce, pathRoughness);
+            if (bounce == 0u) {
+              sampleDiff += dTerm;
+              sampleSpec += sTerm;
+            } else if (firstIsSpecular) {
+              sampleSpec += dTerm + sTerm;
+            } else {
+              sampleDiff += dTerm + sTerm;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // NEE 3: Analytic Lights (single-pass WRS local importance on bounce 0, global CDF on bounces >= 1)
+  {
+    const uint nLights = uLight.lightHeader.x;
+    if (nLights > 0u) {
+      const bool perfOpt = (uFrame.qualityParams.z & 8u) != 0u;
+      const uint nLs1 = max(1u, clamp(uFrame.qualityParams.x, 1u, 8u) / 2u);
+      const uint nLs = (bounce == 0u) ? nLs0Eff : ((perfOpt && bounce >= 2u) ? 1u : nLs1);
+      const float invLs = 1.0f / float(nLs);
+      if (bounce == 0u) {
+        for (uint base = 0u; base < nLs; base += 4u) {
+          const uint m = min(4u, nLs - base);
+          uvec4 bIdx;
+          vec4 bProb;
+          if (sampleLocalLightBatch4(rayBias, surf.normal, true, m, rng, bIdx, bProb) > 1e-9) {
+            for (uint k = 0u; k < m; ++k) {
+              const uint lIdx = (k == 0u) ? bIdx.x : ((k == 1u) ? bIdx.y : ((k == 2u) ? bIdx.z : bIdx.w));
+              const float lProb = (k == 0u) ? bProb.x : ((k == 1u) ? bProb.y : ((k == 2u) ? bProb.z : bProb.w));
+              const vec2 uLPt = next2D(rng);
+              const LightSample als = evalAnalyticLightEntry(lIdx, lProb, uLPt, rayBias);
+              accumAnalyticLightSample(als, rayBias, surf, viewDir, throughput, bounce,
+                                       pathRoughness, firstIsSpecular, invLs, nLs, sampleDiff, sampleSpec);
+            }
+          }
+        }
+      } else {
+        for (uint li = 0u; li < nLs; ++li) {
+          const float uLSel = next1D(rng);
+          const vec2 uLPt = next2D(rng);
+          const LightSample als = sampleAnalyticLight(uLSel, uLPt, rayBias);
+          accumAnalyticLightSample(als, rayBias, surf, viewDir, throughput, bounce,
+                                   pathRoughness, firstIsSpecular, invLs, nLs, sampleDiff, sampleSpec);
+        }
+      }
+    }
+  }
+}
+
+void applyPrimaryVolumetricFog(vec3 camOrigin, vec3 viewDir, float hitDist,
+                               float sigmaS, bool perfOpt, inout SamplerState rng,
+                               inout vec3 sampleDiff, inout vec3 sampleSpec,
+                               inout vec3 sampleEmissive) {
+  if (sigmaS <= 1e-5) return;
+  const float maxVolDist = min(hitDist, 12.0);
+  const float transmittance = exp(-sigmaS * 0.65 * maxVolDist);
+  sampleDiff *= transmittance;
+  sampleSpec *= transmittance;
+  sampleEmissive *= transmittance;
+
+  if (uLight.lightHeader.x == 0u) return;
+  const float minVolDist = min(0.25, maxVolDist * 0.35);
+  const float volSpan = max(maxVolDist - minVolDist, 0.0);
+  if (volSpan <= 1e-4) return;
+  const uint volSteps = clamp(uFrame.qualityParams.y, 1u, 8u);
+  const uint effVolSteps = perfOpt
+      ? clamp(uint(ceil(float(volSteps) * clamp(maxVolDist / 4.5, 0.35, 1.0))), 2u, volSteps)
+      : volSteps;
+  const float invVolSteps = 1.0 / float(effVolSteps);
+  for (uint vs = 0u; vs < effVolSteps; ++vs) {
+    const float uT = (float(vs) + next1D(rng)) * invVolSteps;
+    const float tVol = minVolDist + volSpan * uT;
+    const vec3 volPos = camOrigin + viewDir * tVol;
+    const vec2 uLPt = next2D(rng);
+    const LightSample als = sampleAnalyticLightLocal(volPos, vec3(0.0), false, rng, uLPt);
+    if (als.valid && als.dist > 2e-3) {
+      const float tMax = (als.dist < 1e19) ? (als.dist - 2e-3) : 1e20;
+      if (!traceAny(volPos, als.wi, 1e-3, tMax)) {
+        const float aniso = clamp(uFrame.volumeColorAniso.w, -0.85, 0.85);
+        // Dual-lobe stage haze: blends isotropic scatter (side visibility of laser cones) with Mie forward lobe.
+        const float ph = mix(0.07957747, hgPhase(dot(viewDir, als.wi), aniso), 0.55);
+        const float trSample = exp(-sigmaS * 0.65 * tVol);
+        const vec3 volColor = uFrame.volumeColorAniso.xyz;
+        const float spotVolGain = (als.lightType == 1u) ? 6.5 : 0.28;
+        const float clampMax = (als.lightType == 1u) ? 5.5 : 0.70;
+        const vec3 inScatter = safeClampRadiance(
+            trSample * sigmaS * volSpan * invVolSteps * volColor * ph * spotVolGain * als.radianceOverPdf,
+            clampMax);
+        sampleEmissive += inScatter;
+      }
+    }
+  }
+}
+
+void main() {
+  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+  uint W = uFrame.renderParams.x;
+  uint H = uFrame.renderParams.y;
+  if (gid.x >= int(W) || gid.y >= int(H)) return;
+
+  uint frameIdx = uFrame.renderParams.z;
+  uint spp = max(1u, uFrame.renderParams.w);
+  uint maxBounces = uFrame.traceParams.x;
+  uint pipelineMode = uFrame.traceParams.y;  // 0 = Deferred, 1 = Forward
+  bool useDof = (uFrame.traceParams.z & 1u) != 0u;
+  bool useJitter = (uFrame.traceParams.z & 2u) != 0u;
+  bool usePreethamSky = (uFrame.traceParams.z & 4u) != 0u;
+  uint emissiveCount = uFrame.traceParams.w;
+  float totalEmissivePow = uFrame.zenithColorPow.w;
+  float probeWeight = uFrame.horizonColorPad.w;
+  float volumeDensity = uFrame.groundColorPad.w;
+  vec3 indoorBg = uFrame.groundColorPad.xyz;
+  SkyParams sky = getSkyParams();
+
+  vec2 frameJitter = useJitter ? uFrame.jitterLens.xy : vec2(0.0);
+
+  vec3 sumDiff = vec3(0.0);
+  vec3 sumSpec = vec3(0.0);
+  vec3 sumEmissive = vec3(0.0);
+  vec3 primaryAlbedo = vec3(1.0);
+  vec3 primaryNormal = vec3(0.0, 1.0, 0.0);
+  float primaryDepth = 1e4;
+  float primaryRough = 0.5;
+  float primaryMetallic = 0.0;
+  float primaryHit = 0.0;
+  float secondaryHitDist = 0.0;
+  vec2 primaryMotion = vec2(0.0);
+
+  // Deferred G-Buffer fast path
+  if (pipelineMode == 0u) {
+    vec4 gbPosDepth = texelFetch(uGbWorldPosDepth, gid, 0);
+    vec2 gbOctN = texelFetch(uGbOctNormal, gid, 0).rg;
+    vec4 gbAlbMet = texelFetch(uGbAlbedoMetallic, gid, 0);
+    vec4 gbRoughEmit = texelFetch(uGbRoughEmissive, gid, 0);
+    vec2 gbMotion = texelFetch(uGbMotionVector, gid, 0).rg;
+
+    bool gbHit = gbRoughEmit.a > 0.5;
+    primaryMotion = gbMotion;
+
+    if (!gbHit) {
+      if (usePreethamSky) {
+        vec3 rayOrigin, rayDir;
+        generateCameraRay(uint(gid.x), uint(gid.y), frameJitter, false, vec2(0.5), rayOrigin, rayDir);
+        sumEmissive = safeClampRadiance(evalSky(rayDir, sky, true), 30.0);
+      } else {
+        sumEmissive = indoorBg;
+      }
+    } else {
+      HitSurface primarySurf;
+      primarySurf.pos = gbPosDepth.xyz;
+      primarySurf.normal = octDecode(gbOctN);
+      primarySurf.geomNormal = primarySurf.normal;
+      primarySurf.uv = vec2(0.0);
+      primarySurf.matId = uint(max(gbRoughEmit.b, 0.0));
+      primarySurf.instanceId = 0u;
+      primarySurf.mat.base_color = gbAlbMet.rgb;
+      primarySurf.mat.metallic = gbAlbMet.a;
+      primarySurf.mat.roughness = clamp(gbRoughEmit.r, 0.02, 1.0);
+      primarySurf.mat.ior = 1.5;
+      primarySurf.mat.clearcoat =
+          ((uFrame.qualityParams.z & 1u) != 0u)
+              ? clamp(uMaterials[primarySurf.matId].ior_coat_flags.y * uFrame.effectParams.w, 0.0, 1.0)
+              : 0.0;
+      primarySurf.mat.clearcoat_roughness = clamp(uMaterials[primarySurf.matId].ior_coat_flags.z, 0.04, 1.0);
+      primarySurf.mat.flags = floatBitsToUint(uMaterials[primarySurf.matId].ior_coat_flags.w);
+      GpuMaterial primRawMat = uMaterials[primarySurf.matId];
+      primarySurf.mat.emissive = (gbRoughEmit.g >= -0.5)
+                                     ? primRawMat.emissive_roughness.xyz
+                                     : vec3(0.0);
+      if (gbRoughEmit.g >= -0.5 && primRawMat.tex_indices.w >= 0 &&
+          (primarySurf.mat.flags & 128u) == 0u &&
+          primRawMat.tex_indices.w == primRawMat.tex_indices.x) {
+        vec3 baseTint = max(primRawMat.base_color_metallic.xyz, vec3(1e-4));
+        primarySurf.mat.emissive *= clamp(primarySurf.mat.base_color / baseTint, vec3(0.0), vec3(4.0));
+      }
+
+      primaryAlbedo = primarySurf.mat.base_color;
+      primaryNormal = primarySurf.normal;
+      primaryDepth = gbPosDepth.w;
+      primaryRough = primarySurf.mat.roughness;
+      primaryMetallic = primarySurf.mat.metallic;
+      primaryHit = 1.0;
+
+      vec3 toCam = uFrame.cameraPosNear.xyz - primarySurf.pos;
+      vec3 primaryViewDir = normalize(toCam);
+      vec3 primaryRayDir = -primaryViewDir;
+      float surfBias = max(1e-3, 1e-3 * primaryDepth);
+      vec3 primEm = evalSurfaceEmissive(primarySurf, primaryViewDir);
+
+      const bool perfOpt = (uFrame.qualityParams.z & 8u) != 0u;
+      uint localMaxBounces = maxBounces;
+      uint localSpp = spp;
+      if (perfOpt && primaryDepth > 2.4 && primarySurf.mat.roughness > 0.42 && primarySurf.mat.metallic < 0.35) {
+        if (primaryDepth > 3.6) {
+          localMaxBounces = min(maxBounces, 2u);
+          localSpp = max(1u, spp / 2u);
+        } else {
+          localMaxBounces = min(maxBounces, 3u);
+        }
+      }
+      const uint nLs0Eff = computeBounce0NLs(primaryDepth, primarySurf.mat.roughness);
+
+      for (uint s = 0u; s < localSpp; ++s) {
+        SamplerState rng = initSampler(uint(gid.x), uint(gid.y), frameIdx, s, localSpp);
+        vec3 sampleDiff = vec3(0.0);
+        vec3 sampleSpec = vec3(0.0);
+        vec3 sampleEmissive = vec3(0.0);
+        vec3 throughput = vec3(1.0);
+        float prevBrdfPdf = 1.0;
+        float pathRoughness = 0.0;
+        bool firstIsSpecular = false;
+
+        if (luminance(primEm) > 1e-6) {
+          sampleEmissive += fireflyClamp(primEm, 0u, 0.0);
+        }
+
+        if (probeWeight > 1e-5) {
+          sampleDiff += sampleProbeIrradiance(primarySurf.pos) * primarySurf.mat.base_color *
+                        (1.0 - primarySurf.mat.metallic) * probeWeight;
+        }
+
+        shadeBounceNEE(primarySurf, primaryViewDir, throughput, 0u, pathRoughness,
+                       false, sky, usePreethamSky, spp, nLs0Eff, rng, sampleDiff, sampleSpec);
+
+        if (localMaxBounces > 0u) {
+          float uLobe = next1D(rng);
+          vec2 uDir = next2D(rng);
+          BrdfSample bs0 = sampleBRDF(primarySurf.mat, primarySurf.normal, primaryViewDir, uLobe, uDir.x, uDir.y);
+          if (bs0.valid) {
+            firstIsSpecular = bs0.isSpecular;
+            pathRoughness = max(pathRoughness, bs0.isSpecular ? primarySurf.mat.roughness : 1.0);
+            float ndotl0 = max(dot(primarySurf.normal, bs0.wi), 0.0);
+            throughput = throughput * (bs0.diffuse + bs0.specular) * (ndotl0 / bs0.pdf);
+            prevBrdfPdf = bs0.pdf;
+
+            vec3 rayOrigin = primarySurf.pos + primarySurf.geomNormal * surfBias;
+            vec3 rayDir = bs0.wi;
+            vec3 prevPos = primarySurf.pos;
+            vec3 prevNormal = primarySurf.normal;
+
+            for (uint bounce = 1u; bounce <= localMaxBounces; ++bounce) {
+              if (any(isnan(throughput)) || max(throughput.x, max(throughput.y, throughput.z)) <= 1e-6) {
+                break;
+              }
+              RayHitInfo hit = traceClosest(rayOrigin, rayDir, 1e-3, 1e30);
+              if (bounce <= 2u && uLight.lightHeader.y > 0u) {
+                AreaDiskHit ah = intersectAnalyticAreaDisks(rayOrigin, rayDir, 1e-3, hit.hit ? hit.t : 1e30);
+                if (ah.hit) {
+                  float pLight = (bounce == 1u)
+                                     ? analyticLightLocalProb(prevPos, prevNormal, ah.lightIdx)
+                                     : analyticLightCdfProb(ah.lightIdx);
+                  float nLs0 = float(nLs0Eff);
+                  float nLs1 = max(1.0, floor(float(clamp(uFrame.qualityParams.x, 1u, 8u)) * 0.5));
+                  float prevNLs = (bounce == 1u) ? nLs0 : nLs1;
+                  float lightPdfSa = pLight * ah.pdfSaUnitProb * prevNLs;
+                  float misW = (lightPdfSa > 0.0) ? powerHeuristic(prevBrdfPdf, lightPdfSa) : 1.0;
+                  vec3 aContrib = fireflyClamp(throughput * ah.radiance * misW, bounce, pathRoughness);
+                  if (firstIsSpecular) sampleSpec += aContrib;
+                  else sampleDiff += aContrib;
+                }
+              }
+              if (!hit.hit) {
+                vec3 skyRad = usePreethamSky ? evalSky(rayDir, sky, true) : indoorBg;
+                float misW = 1.0;
+                if (usePreethamSky) {
+                  float spdf = skyLightPdf(rayDir, sky);
+                  if (spdf > 0.0) misW = powerHeuristic(prevBrdfPdf, spdf);
+                }
+                vec3 contrib = fireflyClamp(throughput * skyRad * misW, bounce, pathRoughness);
+                if (firstIsSpecular) sampleSpec += contrib;
+                else sampleDiff += contrib;
+                break;
+              }
+
+              if (bounce == 1u && s == 0u) {
+                secondaryHitDist = hit.t;
+              }
+
+              HitSurface surf = fetchSurface(hit, rayDir, hit.t, bounce);
+              vec3 hitEm = evalSurfaceEmissive(surf, -rayDir);
+              if (luminance(hitEm) > 1e-6 && dot(surf.emitterNormal, -rayDir) > 1e-5) {
+                float misW = 1.0;
+                if (emissiveCount > 0u) {
+                  float lightPdf = emissiveLightPdfSolidAngle(hit.triIndex, rayOrigin, surf.pos,
+                                                               surf.emitterNormal, emissiveCount, totalEmissivePow);
+                  misW = powerHeuristic(prevBrdfPdf, lightPdf);
+                }
+                vec3 contrib = fireflyClamp(throughput * hitEm * misW, bounce, pathRoughness);
+                if (firstIsSpecular) sampleSpec += contrib;
+                else sampleDiff += contrib;
+              }
+
+              vec3 viewDir = -rayDir;
+              shadeBounceNEE(surf, viewDir, throughput, bounce, pathRoughness,
+                             firstIsSpecular, sky, usePreethamSky, spp, nLs0Eff, rng, sampleDiff, sampleSpec);
+
+              if (bounce >= localMaxBounces) break;
+
+              if (applyRussianRoulette(bounce, throughput, next1D(rng))) break;
+
+              float uL = next1D(rng);
+              vec2 uD = next2D(rng);
+              BrdfSample bs = sampleBRDF(surf.mat, surf.normal, viewDir, uL, uD.x, uD.y);
+              if (!bs.valid) break;
+              pathRoughness = max(pathRoughness, bs.isSpecular ? surf.mat.roughness : 1.0);
+              float ndotl = max(dot(surf.normal, bs.wi), 0.0);
+              throughput = throughput * (bs.diffuse + bs.specular) * (ndotl / bs.pdf);
+              prevBrdfPdf = bs.pdf;
+              prevPos = surf.pos;
+              prevNormal = surf.normal;
+              rayOrigin = surf.pos + surf.geomNormal * 1e-3;
+              rayDir = bs.wi;
+            }
+          }
+        }
+
+        if (volumeDensity > 1e-5) {
+          applyPrimaryVolumetricFog(uFrame.cameraPosNear.xyz, primaryRayDir, primaryDepth,
+                                    volumeDensity, perfOpt, rng, sampleDiff, sampleSpec, sampleEmissive);
+        }
+
+        sumDiff += sampleDiff;
+        sumSpec += sampleSpec;
+        sumEmissive += sampleEmissive;
+      }
+
+      float invSpp = 1.0 / float(localSpp);
+      sumDiff *= invSpp;
+      sumSpec *= invSpp;
+      sumEmissive *= invSpp;
+    }
+  } else {
+    // Forward / Full-Ray primary mode
+    primaryMotion = texelFetch(uGbMotionVector, gid, 0).rg;
+
+    for (uint s = 0u; s < spp; ++s) {
+      SamplerState rng = initSampler(uint(gid.x), uint(gid.y), frameIdx, s, spp);
+      vec2 sub = useJitter ? frameJitter : (next2D(rng) - vec2(0.5));
+      vec2 lensU = useDof ? next2D(rng) : vec2(0.5);
+
+      vec3 rayOrigin, rayDir;
+      generateCameraRay(uint(gid.x), uint(gid.y), sub, useDof, lensU, rayOrigin, rayDir);
+      vec3 primaryOrigin = rayOrigin;
+      vec3 primaryDir = rayDir;
+      float hitDist0 = 1e4;
+
+      vec3 throughput = vec3(1.0);
+      vec3 sampleDiff = vec3(0.0);
+      vec3 sampleSpec = vec3(0.0);
+      vec3 sampleEmissive = vec3(0.0);
+      float prevBrdfPdf = 1.0;
+      float pathRoughness = 0.0;
+      bool firstIsSpecular = false;
+      vec3 prevPos = rayOrigin;
+      vec3 prevNormal = vec3(0.0, 1.0, 0.0);
+
+      const bool perfOpt = (uFrame.qualityParams.z & 8u) != 0u;
+      uint localMaxBounces = maxBounces;
+      uint nLs0Eff = clamp(uFrame.qualityParams.x, 1u, 8u);
+
+      for (uint bounce = 0u; bounce <= localMaxBounces; ++bounce) {
+        float tmin = (bounce == 0u) ? uFrame.cameraPosNear.w : 1e-3;
+        RayHitInfo hit = traceClosest(rayOrigin, rayDir, tmin, 1e30);
+        if (bounce >= 1u && bounce <= 2u && uLight.lightHeader.y > 0u) {
+          AreaDiskHit ah = intersectAnalyticAreaDisks(rayOrigin, rayDir, 1e-3, hit.hit ? hit.t : 1e30);
+          if (ah.hit) {
+            float pLight = (bounce == 1u)
+                               ? analyticLightLocalProb(prevPos, prevNormal, ah.lightIdx)
+                               : analyticLightCdfProb(ah.lightIdx);
+            float nLs0 = float(nLs0Eff);
+            float nLs1 = max(1.0, floor(float(clamp(uFrame.qualityParams.x, 1u, 8u)) * 0.5));
+            float prevNLs = (bounce == 1u) ? nLs0 : nLs1;
+            float lightPdfSa = pLight * ah.pdfSaUnitProb * prevNLs;
+            float misW = (lightPdfSa > 0.0) ? powerHeuristic(prevBrdfPdf, lightPdfSa) : 1.0;
+            vec3 aContrib = fireflyClamp(throughput * ah.radiance * misW, bounce, pathRoughness);
+            if (firstIsSpecular) sampleSpec += aContrib;
+            else sampleDiff += aContrib;
+          }
+        }
+        if (!hit.hit) {
+          vec3 skyRad = usePreethamSky ? evalSky(rayDir, sky, true) : indoorBg;
+          float misW = 1.0;
+          if (bounce > 0u && usePreethamSky) {
+            float spdf = skyLightPdf(rayDir, sky);
+            if (spdf > 0.0) misW = powerHeuristic(prevBrdfPdf, spdf);
+          }
+          vec3 contrib = fireflyClamp(throughput * skyRad * misW, bounce, pathRoughness);
+          if (bounce == 0u) sampleEmissive += contrib;
+          else if (firstIsSpecular) sampleSpec += contrib;
+          else sampleDiff += contrib;
+          break;
+        }
+
+        if (bounce == 0u) hitDist0 = hit.t;
+        if (bounce == 1u && s == 0u) {
+          secondaryHitDist = hit.t;
+        }
+
+        HitSurface surf = fetchSurface(hit, rayDir, hit.t, bounce);
+        if (bounce == 0u) {
+          nLs0Eff = computeBounce0NLs(hit.t, surf.mat.roughness);
+          if (perfOpt && hit.t > 2.5 && surf.mat.roughness > 0.45 && surf.mat.metallic < 0.3) {
+            localMaxBounces = min(maxBounces, max(2u, maxBounces - 2u));
+          }
+        }
+        if (bounce == 0u && s == 0u) {
+          primaryAlbedo = surf.mat.base_color;
+          primaryNormal = surf.normal;
+          primaryDepth = hit.t;
+          primaryRough = surf.mat.roughness;
+          primaryMetallic = surf.mat.metallic;
+          primaryHit = 1.0;
+
+          vec4 curClip = uFrame.viewProj * vec4(surf.pos, 1.0);
+          vec4 prevWorldPos = uInstances[surf.instanceId].prev_from_world * vec4(surf.pos, 1.0);
+          vec4 prevClip = uFrame.prevViewProj * prevWorldPos;
+          vec2 curUV = (curClip.xy / max(abs(curClip.w), 1e-6)) * 0.5 + 0.5;
+          vec2 prevUV = (prevClip.xy / max(abs(prevClip.w), 1e-6)) * 0.5 + 0.5;
+          primaryMotion = curUV - prevUV;
+        }
+
+        vec3 hitEm = evalSurfaceEmissive(surf, -rayDir);
+        if (luminance(hitEm) > 1e-6 &&
+            (bounce == 0u || dot(surf.emitterNormal, -rayDir) > 1e-5)) {
+          float misW = 1.0;
+          if (bounce > 0u && emissiveCount > 0u) {
+            float lightPdf = emissiveLightPdfSolidAngle(hit.triIndex, rayOrigin, surf.pos,
+                                                         surf.emitterNormal, emissiveCount, totalEmissivePow);
+            misW = powerHeuristic(prevBrdfPdf, lightPdf);
+          }
+          vec3 contrib = fireflyClamp(throughput * hitEm * misW, bounce, pathRoughness);
+          if (bounce == 0u) sampleEmissive += contrib;
+          else if (firstIsSpecular) sampleSpec += contrib;
+          else sampleDiff += contrib;
+        }
+
+        if (bounce == 0u && probeWeight > 1e-5) {
+          sampleDiff += sampleProbeIrradiance(surf.pos) * surf.mat.base_color *
+                        (1.0 - surf.mat.metallic) * probeWeight;
+        }
+
+        vec3 viewDir = -rayDir;
+        shadeBounceNEE(surf, viewDir, throughput, bounce, pathRoughness,
+                       firstIsSpecular, sky, usePreethamSky, spp, nLs0Eff, rng, sampleDiff, sampleSpec);
+
+        if (bounce >= localMaxBounces) break;
+
+        if (applyRussianRoulette(bounce, throughput, next1D(rng))) break;
+
+        float uL = next1D(rng);
+        vec2 uD = next2D(rng);
+        BrdfSample bs = sampleBRDF(surf.mat, surf.normal, viewDir, uL, uD.x, uD.y);
+        if (!bs.valid) break;
+        if (bounce == 0u) firstIsSpecular = bs.isSpecular;
+        pathRoughness = max(pathRoughness, bs.isSpecular ? surf.mat.roughness : 1.0);
+        float ndotl = max(dot(surf.normal, bs.wi), 0.0);
+        throughput = throughput * (bs.diffuse + bs.specular) * (ndotl / bs.pdf);
+        if (any(isnan(throughput)) || max(throughput.x, max(throughput.y, throughput.z)) <= 1e-6) {
+          break;
+        }
+        prevBrdfPdf = bs.pdf;
+        prevPos = surf.pos;
+        prevNormal = surf.normal;
+        rayOrigin = surf.pos + surf.geomNormal * 1e-3;
+        rayDir = bs.wi;
+      }
+
+      if (volumeDensity > 1e-5 && hitDist0 < 1e3) {
+        applyPrimaryVolumetricFog(primaryOrigin, primaryDir, hitDist0,
+                                  volumeDensity, perfOpt, rng, sampleDiff, sampleSpec, sampleEmissive);
+      }
+
+      sumDiff += sampleDiff;
+      sumSpec += sampleSpec;
+      sumEmissive += sampleEmissive;
+    }
+
+    float invSpp = 1.0 / float(spp);
+    sumDiff *= invSpp;
+    sumSpec *= invSpp;
+    sumEmissive *= invSpp;
+  }
+
+  vec3 safeAlbedo = max(primaryAlbedo, vec3(0.04));
+  vec3 demodDiff = (primaryHit > 0.5) ? (sumDiff / safeAlbedo) : vec3(0.0);
+  vec3 outAlb = (primaryHit > 0.5) ? safeAlbedo : vec3(1.0);
+
+  demodDiff = safeClampRadiance(demodDiff, 100.0);
+  sumSpec = safeClampRadiance(sumSpec, 100.0);
+  sumEmissive = safeClampRadiance(sumEmissive, 100.0);
+
+  imageStore(uOutDemodDiffuse, gid, vec4(demodDiff, primaryHit));
+  imageStore(uOutSpecular, gid, vec4(sumSpec, primaryRough));
+  imageStore(uOutEmissive, gid, vec4(sumEmissive, secondaryHitDist));
+  imageStore(uOutHitDistance, gid, vec4(primaryHit > 0.5 ? primaryDepth : 1e4, 0.0, 0.0, 1.0));
+  imageStore(uOutAlbedo, gid, vec4(outAlb, primaryMetallic));
+  imageStore(uOutNormal, gid, vec4(octEncode(primaryNormal), 0.0, 0.0));
+  imageStore(uOutLinearDepth, gid, vec4(primaryDepth, 0.0, 0.0, 1.0));
+  imageStore(uOutMotionVector, gid, vec4(primaryMotion, 0.0, 0.0));
+}

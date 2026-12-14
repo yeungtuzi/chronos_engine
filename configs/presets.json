@@ -1,0 +1,59 @@
+{
+  // 用 // 注释与尾逗号书写，解析器均支持；键名即字段名。
+  // 未知键 / 未知枚举 / 越界值会在加载时报错，不会静默忽略。
+  // T3 原始规格全文（中文）保存在 vk_pt_demo/configs/presets.spec.md。
+  "schema": 1,
+  "description": "RTX 4070 Ti, 1920x1080, 60fps = 16.67 ms frame budget",
+  "presets": {
+    "low": {
+      "description": "Low 档：<8.5ms @ 4070Ti / 兼容甜点卡 60fps。540p -> 1080p TAAU，仅 TAAU + ACES。",
+      "render_scale": 0.50,
+      "spp": 1,
+      "max_bounces": 2,
+      "mip_bias": 1.0,
+      "max_anisotropy": 2,
+      "atrous_iterations": 2,
+      "taa_mode": "taau",
+      "bloom": false,
+      "dof": false,
+      "chromatic_aberration": false,
+      "tonemap": "aces"
+    },
+    "medium": {
+      "description": "Medium 档：核心锚点，1080p 稳定 >=60fps（11.5~14.5ms）。810p -> 1080p TAAU，含 NEE + MIS。",
+      "render_scale": 0.75,
+      "spp": 1,
+      "max_bounces": 3,
+      "mip_bias": 0.0,
+      "max_anisotropy": 8,
+      "atrous_iterations": 3,
+      "taa_mode": "taau",
+      "bloom": true,
+      "dof": false,
+      "chromatic_aberration": false,
+      "tonemap": "aces"
+    },
+    "high": {
+      "description": "High 档：30~45fps @ 4070Ti（22~30ms）。原生 1080p，TAA 软混合 + AgX + bloom（对齐 Cycles FOG_GLOW）；dof/ca 关。",
+      "render_scale": 1.00,
+      "spp": 2,
+      "max_bounces": 5,
+      "mip_bias": -0.5,
+      "max_anisotropy": 16,
+      "atrous_iterations": 4,
+      "taa_mode": "taau",
+      "bloom": true,
+      "dof": false,
+      "chromatic_aberration": false,
+      "tonemap": "aces"
+    },
+    "default": "medium"
+  },
+  "runtime": {
+    "width": 1920,
+    "height": 1080,
+    "pipeline": "deferred",
+    "taa_history_frames": 8
+  },
+  "overrides": []
+}

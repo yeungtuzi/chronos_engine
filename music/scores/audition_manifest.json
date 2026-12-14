@@ -1,0 +1,25 @@
+[
+  {
+    "name": "S3_02_Chronos_Engine",
+    "title": "Chronos Engine",
+    "style": "Progressive Minimalist Electronic & Kinetic Percussion",
+    "bpm": 130.0,
+    "key": "E Minor (Em - D/F# - G - Cmaj7 - Bsus4)",
+    "fps": 30.0,
+    "frame_count": 2924,
+    "duration_sec": 97.452,
+    "instruments": [
+      "bass_drum",
+      "cyber_arp",
+      "cymbal",
+      "drums",
+      "hihat",
+      "marimba",
+      "synth_pad",
+      "triple_bass",
+      "tubular_bells",
+      "vibes"
+    ],
+    "total_events": 2992
+  }
+]

@@ -1,0 +1,26 @@
+# Build outputs & packages
+build-*/
+build/
+dist/
+bench_results/
+*.log
+*.ppm
+*.hdr
+*.mp4
+
+# Intermediate asset generation workdir
+work/
+
+# Pre-baked large binary bundle (>100 MiB hd_textures.bin exceeds GitHub file limit).
+# Release packages bundle this directory pre-built, or regenerate locally via tools/.
+assets/chronos_original/
+
+# Compiled shader binaries (generated at CMake build time)
+shaders/*.spv
+!third_party/prebuilt/placeholder.spv
+
+# OS / Editor
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

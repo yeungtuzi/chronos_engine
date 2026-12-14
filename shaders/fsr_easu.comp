@@ -1,0 +1,158 @@
+#version 460
+// fsr_easu.comp — Standard cross-vendor Vulkan compute shader implementing AMD FSR 1.0 EASU
+// (12-tap directional edge-adaptive spatial upscaling + SSAA Lanczos2 downsampling).
+// Operates on perceptual SDR sRGB [0,1] or HDR ST.2084 PQ [0,1] buffer in RGBA16F.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uSrc;
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D uDst;
+
+layout(push_constant) uniform EasuPush {
+  uvec4 dims;  // x = inW, y = inH, z = outW, w = outH
+} pc;
+
+float fastLuma(vec3 c) {
+  return 0.5 * c.g + 0.25 * c.r + 0.25 * c.b;
+}
+
+vec3 fetchSrc(ivec2 coord, ivec2 maxCoord) {
+  return texelFetch(uSrc, clamp(coord, ivec2(0), maxCoord), 0).rgb;
+}
+
+void fsrEasuSet(inout vec2 dir, inout float len, float w,
+                float lA, float lB, float lC, float lD, float lE) {
+  float lenX = max(abs(lD - lC), abs(lC - lB));
+  float dirX = lD - lB;
+  dir.x += dirX * w;
+  lenX = clamp(abs(dirX) / max(lenX, 1e-4), 0.0, 1.0);
+  len += (lenX * lenX) * w;
+
+  float lenY = max(abs(lE - lC), abs(lC - lA));
+  float dirY = lE - lA;
+  dir.y += dirY * w;
+  lenY = clamp(abs(dirY) / max(lenY, 1e-4), 0.0, 1.0);
+  len += (lenY * lenY) * w;
+}
+
+void fsrEasuTap(inout vec3 aC, inout float aW, vec2 off, vec2 dir, vec2 len,
+                float lob, float clp, vec3 c) {
+  vec2 v = vec2(off.x * dir.x + off.y * dir.y, off.x * (-dir.y) + off.y * dir.x);
+  v *= len;
+  float d2 = min(dot(v, v), clp);
+  float wB = (2.0 / 5.0) * d2 - 1.0;
+  float wA = lob * d2 - 1.0;
+  wB = (25.0 / 16.0) * (wB * wB) - (9.0 / 16.0);
+  float w = wB * (wA * wA);
+  aC += c * w;
+  aW += w;
+}
+
+float lanczos2Weight(float x) {
+  float ax = abs(x);
+  if (ax >= 2.0) return 0.0;
+  if (ax < 1e-4) return 1.0;
+  const float kPi = 3.14159265359;
+  float px = kPi * ax;
+  return (sin(px) / px) * (sin(px * 0.5) / (px * 0.5));
+}
+
+void main() {
+  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+  uint inW = pc.dims.x, inH = pc.dims.y;
+  uint outW = pc.dims.z, outH = pc.dims.w;
+  if (gid.x >= int(outW) || gid.y >= int(outH)) return;
+  ivec2 maxCoord = ivec2(int(inW) - 1, int(inH) - 1);
+
+  if (inW == outW && inH == outH) {
+    vec3 c = fetchSrc(gid, maxCoord);
+    imageStore(uDst, gid, vec4(clamp(c, 0.0, 1.0), 1.0));
+    return;
+  }
+
+  vec2 scaleRatio = vec2(float(inW), float(inH)) / vec2(float(outW), float(outH));
+  vec2 pp = (vec2(gid) + 0.5) * scaleRatio - 0.5;
+
+  // SSAA downsampling path when render_scale > 1.0
+  if (inW > outW || inH > outH) {
+    vec2 invR = 1.0 / max(scaleRatio, vec2(1.0));
+    ivec2 center = ivec2(round(pp));
+    vec3 acc = vec3(0.0);
+    float wSum = 0.0;
+    for (int dy = -2; dy <= 2; ++dy) {
+      float wy = lanczos2Weight((float(center.y + dy) - pp.y) * invR.y);
+      if (abs(wy) < 1e-5) continue;
+      for (int dx = -2; dx <= 2; ++dx) {
+        float wx = lanczos2Weight((float(center.x + dx) - pp.x) * invR.x);
+        float w = wx * wy;
+        acc += fetchSrc(center + ivec2(dx, dy), maxCoord) * w;
+        wSum += w;
+      }
+    }
+    vec3 downCol = (wSum > 1e-5) ? (acc / wSum) : fetchSrc(center, maxCoord);
+    imageStore(uDst, gid, vec4(clamp(downCol, 0.0, 1.0), 1.0));
+    return;
+  }
+
+  // AMD FSR 1.0 EASU 12-tap directional spatial upscaling
+  vec2 fp = floor(pp);
+  vec2 f = pp - fp;
+  ivec2 ip = ivec2(fp);
+
+  vec3 b = fetchSrc(ip + ivec2(0, -1), maxCoord);
+  vec3 c = fetchSrc(ip + ivec2(1, -1), maxCoord);
+  vec3 e = fetchSrc(ip + ivec2(-1, 0), maxCoord);
+  vec3 f0 = fetchSrc(ip + ivec2(0, 0), maxCoord);
+  vec3 g = fetchSrc(ip + ivec2(1, 0), maxCoord);
+  vec3 h = fetchSrc(ip + ivec2(2, 0), maxCoord);
+  vec3 i = fetchSrc(ip + ivec2(-1, 1), maxCoord);
+  vec3 j = fetchSrc(ip + ivec2(0, 1), maxCoord);
+  vec3 k = fetchSrc(ip + ivec2(1, 1), maxCoord);
+  vec3 l = fetchSrc(ip + ivec2(2, 1), maxCoord);
+  vec3 n = fetchSrc(ip + ivec2(0, 2), maxCoord);
+  vec3 o = fetchSrc(ip + ivec2(1, 2), maxCoord);
+
+  float bL = fastLuma(b), cL = fastLuma(c);
+  float eL = fastLuma(e), fL = fastLuma(f0), gL = fastLuma(g), hL = fastLuma(h);
+  float iL = fastLuma(i), jL = fastLuma(j), kL = fastLuma(k), lL = fastLuma(l);
+  float nL = fastLuma(n), oL = fastLuma(o);
+
+  vec2 dir = vec2(0.0);
+  float len = 0.0;
+  fsrEasuSet(dir, len, (1.0 - f.x) * (1.0 - f.y), bL, eL, fL, gL, jL);
+  fsrEasuSet(dir, len, f.x * (1.0 - f.y),         cL, fL, gL, hL, kL);
+  fsrEasuSet(dir, len, (1.0 - f.x) * f.y,         fL, iL, jL, kL, nL);
+  fsrEasuSet(dir, len, f.x * f.y,                 gL, jL, kL, lL, oL);
+
+  float dirR = dot(dir, dir);
+  bool zro = dirR < (1.0 / 32768.0);
+  dir = zro ? vec2(1.0, 0.0) : (dir * inversesqrt(dirR));
+
+  len = len * 0.5;
+  len *= len;
+  float stretch = dot(dir, dir) / max(abs(dir.x), abs(dir.y));
+  vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
+  float lob = 0.5 + ((0.25 - 0.04) - 0.5) * len;
+  float clp = 1.0 / max(lob, 1e-4);
+
+  vec3 min4 = min(min(f0, g), min(j, k));
+  vec3 max4 = max(max(f0, g), max(j, k));
+
+  vec3 aC = vec3(0.0);
+  float aW = 0.0;
+  fsrEasuTap(aC, aW, vec2( 0.0, -1.0) - f, dir, len2, lob, clp, b);
+  fsrEasuTap(aC, aW, vec2( 1.0, -1.0) - f, dir, len2, lob, clp, c);
+  fsrEasuTap(aC, aW, vec2(-1.0,  1.0) - f, dir, len2, lob, clp, i);
+  fsrEasuTap(aC, aW, vec2( 0.0,  1.0) - f, dir, len2, lob, clp, j);
+  fsrEasuTap(aC, aW, vec2( 0.0,  0.0) - f, dir, len2, lob, clp, f0);
+  fsrEasuTap(aC, aW, vec2(-1.0,  0.0) - f, dir, len2, lob, clp, e);
+  fsrEasuTap(aC, aW, vec2( 1.0,  1.0) - f, dir, len2, lob, clp, k);
+  fsrEasuTap(aC, aW, vec2( 2.0,  1.0) - f, dir, len2, lob, clp, l);
+  fsrEasuTap(aC, aW, vec2( 2.0,  0.0) - f, dir, len2, lob, clp, h);
+  fsrEasuTap(aC, aW, vec2( 1.0,  0.0) - f, dir, len2, lob, clp, g);
+  fsrEasuTap(aC, aW, vec2( 1.0,  2.0) - f, dir, len2, lob, clp, o);
+  fsrEasuTap(aC, aW, vec2( 0.0,  2.0) - f, dir, len2, lob, clp, n);
+
+  vec3 result = clamp(aC / max(aW, 1e-5), min4, max4);
+  imageStore(uDst, gid, vec4(clamp(result, 0.0, 1.0), 1.0));
+}

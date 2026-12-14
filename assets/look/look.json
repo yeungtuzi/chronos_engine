@@ -1,0 +1,49 @@
+{
+  "_comment": [
+    "由 tools/gen_look_luts.py 从 Blender 自带 OCIO config 生成，勿手改。",
+    "view_transform = AgX；look = AgX - Medium High Contrast；exposure -2.0 EV（烘进 blend）；",
+    "encode_gain = 成片编码端 --gain 1:0.91:1。",
+    "运行时链见 tools/gen_look_luts.py 文件头注释与 src/shared/look.hpp。"
+  ],
+  "view_transform": "AgX",
+  "look": "AgX - Medium High Contrast",
+  "exposure_ev": -2.0,
+  "encode_gain": [
+    1.0,
+    0.91,
+    1.0
+  ],
+  "ocio_config": "blender/colormanagement/config.ocio (AgX)",
+  "shaper": {
+    "min": -12.47393,
+    "max": 12.5260688117
+  },
+  "agx_cube": {
+    "file": "look_agx_srgb.cube",
+    "domain_min": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "domain_max": [
+      1.0,
+      1.0,
+      1.0
+    ],
+    "note": "AgX Base sRGB formation LUT；输入为 E-gamut log2 归一化到 [0,1]"
+  },
+  "contrast_curve": {
+    "file": "look_filmic_to_0-85_1-011.spi1d"
+  },
+  "contrast_base": {
+    "file": "look_filmic_to_0-70_1-03.spi1d"
+  },
+  "look_mix": 0.2,
+  "scene_scale": [
+    1.0,
+    1.0,
+    1.0
+  ],
+  "matrix_rec709_to_egamut": null,
+  "matrix_egamut_to_rec709": null
+}

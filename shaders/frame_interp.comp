@@ -1,0 +1,194 @@
+#version 460
+// frame_interp.comp — Deterministic cross-vendor Vulkan compute midpoint frame interpolation.
+// Uses scattered t=0.5 surface IDs (uMidId) from fg_scatter.comp to track fast-moving foreground
+// cleanly across t=0.5, and reconstructs exposed disocclusion wakes via expanding-ring max-depth
+// background velocity lookup + hard occlusion rejection (zero double-ghosting).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uPrevColor;
+layout(set = 0, binding = 1) uniform sampler2D uCurColor;
+layout(set = 0, binding = 2) uniform sampler2D uMotion;     // curUV - prevUV (rg)
+layout(set = 0, binding = 3) uniform sampler2D uCurDepth;   // internal linearDepth
+layout(set = 0, binding = 4) uniform sampler2D uPrevDepth;  // previous internal linearDepth
+layout(set = 0, binding = 5, rgba16f) writeonly uniform image2D uOutInterp;
+layout(set = 0, binding = 6, r32ui) readonly uniform uimage2D uMidId;
+
+layout(push_constant) uniform FgPush {
+  uint out_w;
+  uint out_h;
+  uint in_w;
+  uint in_h;
+} pc;
+
+vec3 safe_rgb(vec3 c) {
+  return mix(clamp(c, vec3(0.0), vec3(65504.0)), vec3(0.0), isnan(c));
+}
+
+void main() {
+  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+  if (gid.x >= int(pc.out_w) || gid.y >= int(pc.out_h)) return;
+
+  vec2 outSize = vec2(float(pc.out_w), float(pc.out_h));
+  vec2 inSize = vec2(float(pc.in_w), float(pc.in_h));
+  vec2 uv = (vec2(gid) + 0.5) / outSize;
+
+  ivec2 inMax = ivec2(int(pc.in_w) - 1, int(pc.in_h) - 1);
+  ivec2 inPx = ivec2(clamp(floor(uv * inSize), vec2(0.0), vec2(inMax)));
+
+  uint totalPx = pc.in_w * pc.in_h;
+  uint idxBits = (totalPx <= 0x7FFFFEu) ? 23u : 25u;
+  uint idxMask = (1u << idxBits) - 1u;
+
+  uint key = imageLoad(uMidId, inPx).r;
+  uint curBucket = (key == 0xFFFFFFFFu) ? 9999u : (key >> idxBits);
+  uint bestKey = key;
+
+  // Close rare 1-px interior scatter pinholes inside fast rotating/shearing foreground
+  // only when opposing cardinal neighbors agree on a much closer relocated surface.
+  uint kL = (inPx.x > 0) ? imageLoad(uMidId, inPx + ivec2(-1, 0)).r : 0xFFFFFFFFu;
+  uint kR = (inPx.x < inMax.x) ? imageLoad(uMidId, inPx + ivec2(1, 0)).r : 0xFFFFFFFFu;
+  if (kL != 0xFFFFFFFFu && kR != 0xFFFFFFFFu) {
+    uint bL = kL >> idxBits;
+    uint bR = kR >> idxBits;
+    uint bMax = max(bL, bR);
+    uint bMin = min(bL, bR);
+    if ((bMax - bMin) <= 18u && (bMax + 14u) < curBucket) {
+      bestKey = (bL <= bR) ? kL : kR;
+      curBucket = bestKey >> idxBits;
+    }
+  }
+  uint kD = (inPx.y > 0) ? imageLoad(uMidId, inPx + ivec2(0, -1)).r : 0xFFFFFFFFu;
+  uint kU = (inPx.y < inMax.y) ? imageLoad(uMidId, inPx + ivec2(0, 1)).r : 0xFFFFFFFFu;
+  if (kD != 0xFFFFFFFFu && kU != 0xFFFFFFFFu) {
+    uint bD = kD >> idxBits;
+    uint bU = kU >> idxBits;
+    uint bMax = max(bD, bU);
+    uint bMin = min(bD, bU);
+    if ((bMax - bMin) <= 18u && (bMax + 14u) < curBucket) {
+      bestKey = (bD <= bU) ? kD : kU;
+    }
+  }
+
+  vec3 interp;
+  if (bestKey != 0xFFFFFFFFu) {
+    // Case A: A frame-N surface landed at this t=0.5 midpoint pixel.
+    uint srcIdx = bestKey & idxMask;
+    ivec2 srcPx = ivec2(int(srcIdx % pc.in_w), int(srcIdx / pc.in_w));
+    srcPx = clamp(srcPx, ivec2(0), inMax);
+
+    vec2 v = texelFetch(uMotion, srcPx, 0).rg;
+    float dScatter = texelFetch(uCurDepth, srcPx, 0).r;
+    if (!(length(v) <= 0.35)) v = vec2(0.0);
+
+    vec2 uvPrevRaw = uv - 0.5 * v;
+    vec2 uvCurRaw = uv + 0.5 * v;
+    bool inPrev = all(greaterThanEqual(uvPrevRaw, vec2(0.0))) && all(lessThanEqual(uvPrevRaw, vec2(1.0)));
+    bool inCur = all(greaterThanEqual(uvCurRaw, vec2(0.0))) && all(lessThanEqual(uvCurRaw, vec2(1.0)));
+
+    vec2 uvPrev = clamp(uvPrevRaw, vec2(0.0), vec2(1.0));
+    vec2 uvCur = clamp(uvCurRaw, vec2(0.0), vec2(1.0));
+
+    vec3 colPrev = safe_rgb(textureLod(uPrevColor, uvPrev, 0.0).rgb);
+    vec3 colCur = safe_rgb(textureLod(uCurColor, uvCur, 0.0).rgb);
+    float dPrev = textureLod(uPrevDepth, uvPrev, 0.0).r;
+    float dCur = textureLod(uCurDepth, uvCur, 0.0).r;
+
+    float dTol = 0.015 * max(dScatter, 0.05) + 0.015;
+    bool okPrev = inPrev && (dScatter > 0.0) && (abs(dPrev - dScatter) <= dTol);
+    bool okCur = inCur && (dScatter > 0.0) && (abs(dCur - dScatter) <= dTol);
+
+    float wPrev = 1.0;
+    float wCur = 1.0;
+    float colDiff = length(colPrev - colCur);
+    if (okPrev && okCur) {
+      if (colDiff > 0.16 && abs(dPrev - dCur) > 0.012) {
+        // Near-contact disocclusion (e.g. fast ball grazing marimba bar): in Case A,
+        // frame N's scattered surface (dScatter == dCur) owns this midpoint pixel.
+        wPrev = 0.0;
+        wCur = 1.0;
+      } else {
+        wPrev = 1.0;
+        wCur = 1.0;
+      }
+    } else if (okCur && !okPrev) {
+      wPrev = 0.0;
+      wCur = 1.0;
+    } else if (okPrev && !okCur) {
+      wPrev = 1.0;
+      wCur = 0.0;
+    } else {
+      // Edge fallback: pick the farther unoccluded background surface.
+      float dEdgeTol = 0.015 * max(min(dPrev, dCur), 0.05) + 0.015;
+      wPrev = inPrev ? 1.0 : 0.05;
+      wCur = inCur ? 1.0 : 0.05;
+      if (dPrev > dCur + dEdgeTol || (colDiff > 0.16 && dPrev > dCur + 0.012)) {
+        wCur = 0.0;
+      } else if (dCur > dPrev + dEdgeTol || (colDiff > 0.16 && dCur > dPrev + 0.012)) {
+        wPrev = 0.0;
+      }
+    }
+
+    interp = (colPrev * wPrev + colCur * wCur) / max(wPrev + wCur, 1e-4);
+  } else {
+    // Case B: Vacated foreground wake at t=0.5 (moving object moved away in scatter).
+    // Search expanding rings on N's depth buffer for the closest surrounding background velocity.
+    float dHere = texelFetch(uCurDepth, inPx, 0).r;
+    float dGate = dHere + 0.015 * max(dHere, 0.05) + 0.015;
+    vec2 vBg = vec2(0.0);
+    bool foundBg = false;
+
+    const ivec2 dirs[8] = ivec2[8](
+      ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1),
+      ivec2(1, 1), ivec2(-1, 1), ivec2(1, -1), ivec2(-1, -1)
+    );
+    const int radii[4] = int[4](3, 9, 22, 45);
+    for (int ri = 0; ri < 4 && !foundBg; ++ri) {
+      int r = radii[ri];
+      float bestD = -1.0;
+      ivec2 bestTap = inPx;
+      for (int di = 0; di < 8; ++di) {
+        ivec2 tap = clamp(inPx + dirs[di] * r, ivec2(0), inMax);
+        float dTap = texelFetch(uCurDepth, tap, 0).r;
+        if (dTap > dGate && dTap > bestD) {
+          vec2 vTap = texelFetch(uMotion, tap, 0).rg;
+          if (length(vTap) <= 0.35) {
+            bestD = dTap;
+            bestTap = tap;
+          }
+        }
+      }
+      if (bestD > 0.0) {
+        vBg = texelFetch(uMotion, bestTap, 0).rg;
+        foundBg = true;
+      }
+    }
+
+    vec2 uvPrevRaw = uv - 0.5 * vBg;
+    vec2 uvCurRaw = uv + 0.5 * vBg;
+    bool inPrev = all(greaterThanEqual(uvPrevRaw, vec2(0.0))) && all(lessThanEqual(uvPrevRaw, vec2(1.0)));
+    bool inCur = all(greaterThanEqual(uvCurRaw, vec2(0.0))) && all(lessThanEqual(uvCurRaw, vec2(1.0)));
+
+    vec2 uvPrev = clamp(uvPrevRaw, vec2(0.0), vec2(1.0));
+    vec2 uvCur = clamp(uvCurRaw, vec2(0.0), vec2(1.0));
+
+    vec3 colPrev = safe_rgb(textureLod(uPrevColor, uvPrev, 0.0).rgb);
+    vec3 colCur = safe_rgb(textureLod(uCurColor, uvCur, 0.0).rgb);
+    float dPrev = textureLod(uPrevDepth, uvPrev, 0.0).r;
+    float dCur = textureLod(uCurDepth, uvCur, 0.0).r;
+
+    float dTol = 0.015 * max(min(dPrev, dCur), 0.05) + 0.015;
+    float wPrev = inPrev ? 1.0 : 0.05;
+    float wCur = inCur ? 1.0 : 0.05;
+    float colDiff = length(colPrev - colCur);
+    if (dPrev > dCur + dTol || (colDiff > 0.16 && dPrev > dCur + 0.012)) {
+      wCur = 0.0;
+    } else if (dCur > dPrev + dTol || (colDiff > 0.16 && dCur > dPrev + 0.012)) {
+      wPrev = 0.0;
+    }
+
+    interp = (colPrev * wPrev + colCur * wCur) / max(wPrev + wCur, 1e-4);
+  }
+
+  imageStore(uOutInterp, gid, vec4(safe_rgb(interp), 1.0));
+}

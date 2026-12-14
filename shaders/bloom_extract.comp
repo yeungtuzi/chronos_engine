@@ -1,0 +1,49 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "include/common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uDemodDiffuse;
+layout(set = 0, binding = 1) uniform sampler2D uAlbedo;
+layout(set = 0, binding = 2) uniform sampler2D uSpecular;
+layout(set = 0, binding = 3) uniform sampler2D uEmissive;
+layout(set = 0, binding = 4, rgba16f) writeonly uniform image2D uOutBloom;
+
+layout(push_constant) uniform Push {
+  uvec2 dstSize;
+  float threshold;
+  float maxClamp;
+} uPush;
+
+vec3 reconstructHdr(vec2 uv) {
+  vec3 demod = texture(uDemodDiffuse, uv).rgb;
+  vec3 alb = texture(uAlbedo, uv).rgb;
+  vec3 spec = texture(uSpecular, uv).rgb;
+  vec3 emis = texture(uEmissive, uv).rgb;
+  return max(demod * alb + spec + emis, vec3(0.0));
+}
+
+void main() {
+  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+  if (gid.x >= int(uPush.dstSize.x) || gid.y >= int(uPush.dstSize.y)) return;
+
+  vec2 invDst = 1.0 / vec2(uPush.dstSize);
+  vec2 uv = (vec2(gid) + 0.5) * invDst;
+  vec2 off = 0.25 * invDst;
+
+  vec3 hdr = 0.25 * (reconstructHdr(clamp(uv + vec2(-off.x, -off.y), 0.0, 1.0)) +
+                     reconstructHdr(clamp(uv + vec2( off.x, -off.y), 0.0, 1.0)) +
+                     reconstructHdr(clamp(uv + vec2(-off.x,  off.y), 0.0, 1.0)) +
+                     reconstructHdr(clamp(uv + vec2( off.x,  off.y), 0.0, 1.0)));
+
+  const float threshold = uPush.threshold;
+  const float knee = 0.25;
+  float l = max(hdr.r, max(hdr.g, hdr.b));
+  float soft = clamp(l - threshold + knee, 0.0, 2.0 * knee);
+  soft = (soft * soft) / max(4.0 * knee, 1e-5);
+  float contrib = max(l - threshold, soft) / max(l, 1e-5);
+  vec3 b = safeClampRadiance(hdr * contrib, uPush.maxClamp);
+  imageStore(uOutBloom, gid, vec4(b, 1.0));
+}

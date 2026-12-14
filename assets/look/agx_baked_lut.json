@@ -1,0 +1,25 @@
+{
+  "source": "baked from Blender 4.5.17 final_4k.blend, view_transform=AgX, look='AgX - Medium High Contrast', exposure=-2.0 (EXPOSURE IS BAKED IN)",
+  "grid": 96,
+  "axis_order": "b,g,r,channel",
+  "dtype": "float16",
+  "domain": "warped: u = sqrt(clamp(linear,0,VMAX)/VMAX) * (grid-1); trilinear in u",
+  "vmax": 8.0,
+  "byte_size": 5308416,
+  "runtime_exposure": "1.0 by default; apply any calibration gain in LINEAR space BEFORE this LUT",
+  "verification": {
+    "0.05": 0.0541,
+    "0.18": 0.1775,
+    "0.30": 0.2594,
+    "1.00": 0.5455,
+    "3.00": 0.77,
+    "5.00": 0.8435,
+    "8.00": 0.898
+  },
+  "verification_error_pct": {
+    "0.30": 0.3,
+    "1.00": 0.14,
+    "3.00": 0.34,
+    "5.00": 0.05
+  }
+}

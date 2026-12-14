@@ -1,0 +1,137 @@
+#version 460
+// taau_resolve.comp — Output-resolution Temporal Anti-Aliasing Upscaling (TAAU).
+// Standard cross-vendor Vulkan compute shader: 3x3 closest-depth dilated motion vectors,
+// 5-tap Catmull-Rom bicubic history resampling, Halton sub-pixel unjittering, and YCoCg variance clamping.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uCurColor;  // internal res (SDR sRGB or HDR PQ)
+layout(set = 0, binding = 1) uniform sampler2D uMotion;    // internal res motion (curUV - prevUV)
+layout(set = 0, binding = 2) uniform sampler2D uDepth;     // internal res linearDepth
+layout(set = 0, binding = 3) uniform sampler2D uHistPrev;  // output res history
+layout(set = 0, binding = 4, rgba16f) writeonly uniform image2D uHistDst;
+
+layout(push_constant) uniform TaauPush {
+  uint out_w;
+  uint out_h;
+  uint in_w;
+  uint in_h;
+  float jitter_px_x;
+  float jitter_px_y;
+  uint reset;
+  uint use_unjitter;
+} pc;
+
+vec3 rgbToYCoCg(vec3 rgb) {
+  float co = rgb.r - rgb.b;
+  float t = rgb.b + 0.5 * co;
+  float cg = rgb.g - t;
+  float y = t + 0.5 * cg;
+  return vec3(y, co, cg);
+}
+
+vec3 yCoCgToRgb(vec3 ycocg) {
+  float t = ycocg.x - 0.5 * ycocg.z;
+  float g = ycocg.z + t;
+  float b = t - 0.5 * ycocg.y;
+  float r = b + ycocg.y;
+  return vec3(r, g, b);
+}
+
+// 5-tap Catmull-Rom bicubic history fetch (zero bilinear mushiness)
+vec3 sampleHistoryCatmullRom(vec2 uv, vec2 texSize) {
+  vec2 pos = uv * texSize;
+  vec2 tc = floor(pos - 0.5) + 0.5;
+  vec2 f = pos - tc;
+  vec2 f2 = f * f;
+  vec2 f3 = f2 * f;
+
+  vec2 w0 = f2 - 0.5 * (f3 + f);
+  vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+  vec2 w3 = 0.5 * (f3 - f2);
+  vec2 w2 = 1.0 - w0 - w1 - w3;
+
+  vec2 w12 = w1 + w2;
+  vec2 tc0 = (tc - 1.0) / texSize;
+  vec2 tc3 = (tc + 2.0) / texSize;
+  vec2 tc12 = (tc + (w2 / max(w12, vec2(1e-5)))) / texSize;
+
+  vec3 s0 = texture(uHistPrev, vec2(tc12.x, tc0.y)).rgb * (w12.x * w0.y);
+  vec3 s1 = texture(uHistPrev, vec2(tc0.x, tc12.y)).rgb * (w0.x * w12.y);
+  vec3 s2 = texture(uHistPrev, vec2(tc12.x, tc12.y)).rgb * (w12.x * w12.y);
+  vec3 s3 = texture(uHistPrev, vec2(tc3.x, tc12.y)).rgb * (w3.x * w12.y);
+  vec3 s4 = texture(uHistPrev, vec2(tc12.x, tc3.y)).rgb * (w12.x * w3.y);
+  float wSum = (w12.x * w0.y) + (w0.x * w12.y) + (w12.x * w12.y) + (w3.x * w12.y) + (w12.x * w3.y);
+  return max((s0 + s1 + s2 + s3 + s4) / max(wSum, 1e-5), vec3(0.0));
+}
+
+void main() {
+  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+  if (gid.x >= int(pc.out_w) || gid.y >= int(pc.out_h)) return;
+
+  vec2 outSize = vec2(float(pc.out_w), float(pc.out_h));
+  vec2 inSize = vec2(float(pc.in_w), float(pc.in_h));
+  vec2 outUV = (vec2(gid) + 0.5) / outSize;
+
+  // 3x3 closest-depth dilated motion vector lookup at internal grid
+  ivec2 inMax = ivec2(int(pc.in_w) - 1, int(pc.in_h) - 1);
+  ivec2 inPx = ivec2(clamp(floor(outUV * inSize), vec2(0.0), vec2(inMax)));
+  float minDepth = 1e9;
+  ivec2 bestPx = inPx;
+  for (int dy = -1; dy <= 1; ++dy) {
+    for (int dx = -1; dx <= 1; ++dx) {
+      ivec2 p = clamp(inPx + ivec2(dx, dy), ivec2(0), inMax);
+      float d = texelFetch(uDepth, p, 0).r;
+      if (d < minDepth) {
+        minDepth = d;
+        bestPx = p;
+      }
+    }
+  }
+  vec2 motion = texelFetch(uMotion, bestPx, 0).rg;
+  vec2 prevUV = outUV - motion;
+  bool inBounds = (pc.reset == 0u) &&
+                  prevUV.x >= 0.0 && prevUV.x <= 1.0 &&
+                  prevUV.y >= 0.0 && prevUV.y <= 1.0;
+
+  // Unjitter current sample coordinate (primary gbuffer shifts clip by +jitter)
+  vec2 jOffsetUV = (pc.use_unjitter != 0u) ? (vec2(pc.jitter_px_x, pc.jitter_px_y) / inSize)
+                                           : vec2(0.0);
+  vec2 curUV = clamp(outUV + jOffsetUV, vec2(0.0), vec2(1.0));
+  vec3 curCol = texture(uCurColor, curUV).rgb;
+
+  // 3x3 neighborhood YCoCg moments around unjittered internal pixel
+  ivec2 nbCenter = ivec2(clamp(floor(curUV * inSize), vec2(0.0), vec2(inMax)));
+  vec3 m1 = vec3(0.0);
+  vec3 m2 = vec3(0.0);
+  for (int dy = -1; dy <= 1; ++dy) {
+    for (int dx = -1; dx <= 1; ++dx) {
+      vec3 s = texelFetch(uCurColor, clamp(nbCenter + ivec2(dx, dy), ivec2(0), inMax), 0).rgb;
+      vec3 ycc = rgbToYCoCg(s);
+      m1 += ycc;
+      m2 += ycc * ycc;
+    }
+  }
+  m1 /= 9.0;
+  m2 /= 9.0;
+  vec3 sigma = sqrt(max(m2 - m1 * m1, vec3(0.0)));
+
+  vec3 resolved = curCol;
+  if (inBounds) {
+    vec3 histRgb = sampleHistoryCatmullRom(prevUV, outSize);
+    vec3 histYcc = rgbToYCoCg(histRgb);
+    float motionPx = length(motion * outSize);
+    float clampGamma = mix(1.65, 1.10, smoothstep(0.1, 2.0, motionPx));
+    vec3 clampedYcc = clamp(histYcc, m1 - clampGamma * sigma, m1 + clampGamma * sigma);
+    vec3 clampedRgb = max(yCoCgToRgb(clampedYcc), vec3(0.0));
+
+    // Jitter sample alignment confidence relative to output pixel
+    vec2 subDist = fract(curUV * inSize - 0.5) - 0.5;
+    float centerWeight = exp(-3.5 * dot(subDist, subDist));
+    float baseAlpha = mix(0.07, 0.22, centerWeight);
+    float alpha = clamp(baseAlpha + 0.12 * smoothstep(0.5, 4.0, motionPx), 0.06, 0.35);
+    resolved = mix(clampedRgb, curCol, alpha);
+  }
+
+  imageStore(uHistDst, gid, vec4(clamp(resolved, 0.0, 1.0), 1.0));
+}

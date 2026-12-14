@@ -1,0 +1,47 @@
+#version 460
+// fg_scatter.comp — Cross-vendor Vulkan compute midpoint velocity scatter for 2x Frame Gen.
+// Relocates frame N surfaces along -0.5 * v to their t=0.5 midpoint pixel using R32_UINT
+// imageAtomicMin (nearest log-quantized depth wins), eliminating foreground double-ghost cutouts.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uMotion;    // curUV - prevUV (rg, internal res)
+layout(set = 0, binding = 1) uniform sampler2D uCurDepth;  // linear depth in meters (internal res)
+layout(set = 0, binding = 2, r32ui) uniform uimage2D uMidId;
+
+layout(push_constant) uniform FgPush {
+  uint out_w;
+  uint out_h;
+  uint in_w;
+  uint in_h;
+} pc;
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (p.x >= int(pc.in_w) || p.y >= int(pc.in_h)) return;
+
+  vec2 v = texelFetch(uMotion, p, 0).rg;
+  float d = texelFetch(uCurDepth, p, 0).r;
+  // Reject NaN, extreme invalid flows, or non-positive depths
+  if (!(length(v) <= 0.35) || !(d > 0.0)) return;
+
+  vec2 inSize = vec2(float(pc.in_w), float(pc.in_h));
+  vec2 uv1 = (vec2(p) + 0.5) / inSize;
+  vec2 uvMid = uv1 - 0.5 * v;
+  if (any(lessThan(uvMid, vec2(0.0))) || any(greaterThanEqual(uvMid, vec2(1.0)))) return;
+
+  ivec2 midPx = clamp(ivec2(floor(uvMid * inSize)), ivec2(0), ivec2(int(pc.in_w) - 1, int(pc.in_h) - 1));
+
+  // Pack (quantized log-depth | linear pixel index) so smallest depth wins atomically.
+  // Empty cleared value in uMidId is 0xFFFFFFFFu; maxBucket guarantees packed < 0xFFFFFFFFu.
+  uint totalPx = pc.in_w * pc.in_h;
+  uint idxBits = (totalPx <= 0x7FFFFEu) ? 23u : 25u;
+  uint maxBucket = (idxBits == 23u) ? 510u : 126u;
+
+  float logNorm = clamp(log2(clamp(d, 0.08, 48.0) / 0.08) / 9.22881869, 0.0, 1.0);
+  uint dQuant = clamp(uint(round(logNorm * float(maxBucket))), 0u, maxBucket);
+  uint linIdx = uint(p.y) * pc.in_w + uint(p.x);
+  uint packedKey = (dQuant << idxBits) | linIdx;
+
+  imageAtomicMin(uMidId, midPx, packedKey);
+}

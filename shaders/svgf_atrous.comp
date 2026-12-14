@@ -1,0 +1,176 @@
+#version 460
+// svgf_atrous.comp — Multi-pass variance-guided SVGF À-Trous spatial wavelet denoiser.
+// Standard cross-vendor Vulkan 1.2 compute shader (joint normal/depth/albedo/variance-luminance
+// + roughness-aware specular guard to keep mirror chrome reflections crisp).
+
+#extension GL_GOOGLE_include_directive : require
+#include "include/common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uInDiff;         // rgb=demod diff, a=varD (pass >= 1)
+layout(set = 0, binding = 1) uniform sampler2D uInSpec;         // rgb=spec+emis, a=varS (pass >= 1)
+layout(set = 0, binding = 2) uniform sampler2D uHistSpecRough;  // a=primaryRough
+layout(set = 0, binding = 3) uniform sampler2D uNormDepth;      // xyz=normal, w=linearDepth
+layout(set = 0, binding = 4) uniform sampler2D uAlbedo;         // rgb=albedo
+layout(set = 0, binding = 5) uniform sampler2D uMoments;        // xy=lumD(m1,m2), zw=lumS(m1,m2)
+layout(set = 0, binding = 6, rgba16f) writeonly uniform image2D uOutDiff;
+layout(set = 0, binding = 7, rgba16f) writeonly uniform image2D uOutSpec;
+
+layout(push_constant) uniform AtrousPush {
+  uint width;
+  uint height;
+  int step_size;
+  uint pass_idx;
+} pc;
+
+void computeCenterVariance(ivec2 gid, ivec2 resMax, vec3 n0, float d0,
+                           out float outVarD, out float outVarS) {
+  if (pc.pass_idx == 0u) {
+    // 3x3 geometry-weighted spatial variance smoothing on pass 0 for stable edge-stopping
+    float sumVD = 0.0;
+    float sumVS = 0.0;
+    float wSum = 0.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+      for (int dx = -1; dx <= 1; ++dx) {
+        const ivec2 tc = clamp(gid + ivec2(dx, dy), ivec2(0), resMax);
+        const vec4 nd = texelFetch(uNormDepth, tc, 0);
+        if (nd.w >= 1e3) continue;
+        const float nl = length(nd.xyz);
+        if (nl <= 0.1) continue;
+        const float wN = pow(max(dot(n0, nd.xyz / nl), 0.0), 16.0);
+        const float wZ = exp(-abs(nd.w - d0) / max(0.05 * d0, 0.01));
+        const float w = wN * wZ;
+        if (w > 1e-4) {
+          const vec4 m = texelFetch(uMoments, tc, 0);
+          const float vD = max(m.y - m.x * m.x, 0.0);
+          const float vS = max(m.w - m.z * m.z, 0.0);
+          sumVD += vD * w;
+          sumVS += vS * w;
+          wSum += w;
+        }
+      }
+    }
+    if (wSum > 1e-4) {
+      outVarD = sumVD / wSum;
+      outVarS = sumVS / wSum;
+    } else {
+      const vec4 m = texelFetch(uMoments, gid, 0);
+      outVarD = max(m.y - m.x * m.x, 0.0);
+      outVarS = max(m.w - m.z * m.z, 0.0);
+    }
+  } else {
+    outVarD = max(texelFetch(uInDiff, gid, 0).a, 0.0);
+    outVarS = max(texelFetch(uInSpec, gid, 0).a, 0.0);
+  }
+}
+
+void main() {
+  const ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+  if (gid.x >= int(pc.width) || gid.y >= int(pc.height)) return;
+  const ivec2 resMax = ivec2(int(pc.width) - 1, int(pc.height) - 1);
+
+  const vec3 diff0 = texelFetch(uInDiff, gid, 0).rgb;
+  const vec3 spec0 = texelFetch(uInSpec, gid, 0).rgb;
+  const vec4 nd0 = texelFetch(uNormDepth, gid, 0);
+  const float n0Len = length(nd0.xyz);
+  const float d0 = nd0.w;
+
+  if (n0Len <= 0.1 || d0 >= 1e3) {
+    imageStore(uOutDiff, gid, vec4(diff0, 0.0));
+    imageStore(uOutSpec, gid, vec4(spec0, 0.0));
+    return;
+  }
+
+  const vec3 n0 = nd0.xyz / n0Len;
+  const vec3 alb0 = texelFetch(uAlbedo, gid, 0).rgb;
+  const float rough0 = clamp(texelFetch(uHistSpecRough, gid, 0).a, 0.02, 1.0);
+
+  float varD0 = 0.0;
+  float varS0 = 0.0;
+  computeCenterVariance(gid, resMax, n0, d0, varD0, varS0);
+
+  const float lumD0 = luminance(diff0);
+  const float lumS0 = luminance(spec0);
+  const float phiLumD = 2.6 * sqrt(max(varD0, 1e-6)) + 0.03 * max(lumD0, 0.05);
+  const float phiLumS = mix(1.25, 3.0, rough0) * sqrt(max(varS0, 1e-6)) + 0.035 * max(lumS0, 0.03);
+  const float phiZ = max(0.025 * d0, 0.004) * (1.0 + 0.25 * float(pc.step_size));
+
+  const float k1D[3] = float[3](0.25, 0.50, 0.25);
+
+  vec3 sumD = diff0 * 0.25;
+  float wSumD = 0.25;
+  float varAccD = 0.25 * 0.25 * varD0;
+
+  vec3 sumS = spec0 * 0.25;
+  float wSumS = 0.25;
+  float varAccS = 0.25 * 0.25 * varS0;
+
+  // Protect ultra-mirror chrome reflections from spatial over-blur at wide À-Trous steps
+  const bool allowSpecBlur = (rough0 >= 0.08) || (pc.step_size <= 1);
+  const float specRoughScale = (rough0 < 0.08) ? 45.0 : 18.0;
+
+  for (int dy = -1; dy <= 1; ++dy) {
+    for (int dx = -1; dx <= 1; ++dx) {
+      if (dx == 0 && dy == 0) continue;
+      const ivec2 tc = clamp(gid + ivec2(dx, dy) * pc.step_size, ivec2(0), resMax);
+      const vec4 nd1 = texelFetch(uNormDepth, tc, 0);
+      const float n1Len = length(nd1.xyz);
+      if (n1Len <= 0.1 || nd1.w >= 1e3) continue;
+
+      const vec3 n1 = nd1.xyz / n1Len;
+      const float d1 = nd1.w;
+      const float ndot = max(dot(n0, n1), 0.0);
+      const float wKern = k1D[dx + 1] * k1D[dy + 1];
+      const float wZ = exp(-abs(d1 - d0) / phiZ);
+
+      const vec4 dSample = texelFetch(uInDiff, tc, 0);
+      const vec3 alb1 = texelFetch(uAlbedo, tc, 0).rgb;
+      const vec3 dAlb = alb1 - alb0;
+      const float wAlb = exp(-dot(dAlb, dAlb) * 16.0);
+      const float wLumD = exp(-abs(luminance(dSample.rgb) - lumD0) / phiLumD);
+      const float wD = wKern * pow(ndot, 64.0) * wZ * wAlb * wLumD;
+      if (wD > 1e-4) {
+        float vD1 = varD0;
+        if (pc.pass_idx == 0u) {
+          const vec4 m1 = texelFetch(uMoments, tc, 0);
+          vD1 = max(m1.y - m1.x * m1.x, 0.0);
+        } else {
+          vD1 = max(dSample.a, 0.0);
+        }
+        sumD += dSample.rgb * wD;
+        wSumD += wD;
+        varAccD += wD * wD * vD1;
+      }
+
+      if (allowSpecBlur) {
+        const vec4 sSample = texelFetch(uInSpec, tc, 0);
+        const float rough1 = clamp(texelFetch(uHistSpecRough, tc, 0).a, 0.02, 1.0);
+        const float wR = exp(-abs(rough1 - rough0) * specRoughScale);
+        const float wZS = exp(-abs(d1 - d0) / (phiZ * 0.7));
+        const float wLumS = exp(-abs(luminance(sSample.rgb) - lumS0) / phiLumS);
+        const float wS = wKern * pow(ndot, 128.0) * wZS * wR * wLumS;
+        if (wS > 1e-4) {
+          float vS1 = varS0;
+          if (pc.pass_idx == 0u) {
+            const vec4 m1 = texelFetch(uMoments, tc, 0);
+            vS1 = max(m1.w - m1.z * m1.z, 0.0);
+          } else {
+            vS1 = max(sSample.a, 0.0);
+          }
+          sumS += sSample.rgb * wS;
+          wSumS += wS;
+          varAccS += wS * wS * vS1;
+        }
+      }
+    }
+  }
+
+  const vec3 outDVal = sumD / wSumD;
+  const float outDVar = clamp(varAccD / max(wSumD * wSumD, 1e-6), 0.0, 256.0);
+  imageStore(uOutDiff, gid, vec4(outDVal, outDVar));
+
+  const vec3 outSVal = sumS / wSumS;
+  const float outSVar = clamp(varAccS / max(wSumS * wSumS, 1e-6), 0.0, 256.0);
+  imageStore(uOutSpec, gid, vec4(outSVal, outSVar));
+}
